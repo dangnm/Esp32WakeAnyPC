@@ -38,6 +38,13 @@ String recordedKeys = "";
 int currentKeyIndex = 0;
 unsigned long lastKeyTime = 0;
 const int KEY_DELAY = 100; // Delay between keys when playing back
+const int MAX_MACRO_LENGTH = 500; // Limit macro to 500 characters to prevent memory overflow
+
+// WiFi reconnection tracking
+unsigned long lastWiFiCheck = 0;
+const unsigned long WIFI_CHECK_INTERVAL = 30000; // Check WiFi every 30 seconds
+int wifiReconnectAttempts = 0;
+const int MAX_WIFI_RECONNECT_ATTEMPTS = 10; // Max reconnect attempts before restart
 
 // Helper function to create mask string
 String createMask(const char* text) {
@@ -670,16 +677,24 @@ void handlePress() {
     
     // Record the key if recording is active
     if (isRecording) {
-      if (key == "BACKSPACE") {
-        recordedKeys += "[BACKSPACE]";
-      } else if (key == "ENTER") {
-        recordedKeys += "[ENTER]";
-      } else if (key == " ") {
-        recordedKeys += "[SPACE]";
+      // Check macro length limit to prevent memory overflow
+      if (recordedKeys.length() >= MAX_MACRO_LENGTH) {
+        Serial.println("WARNING: Macro length limit reached! Stopping recording.");
+        isRecording = false;
+        preferences.putString("macro", recordedKeys);
+        Serial.println("Macro auto-saved due to length limit");
       } else {
-        recordedKeys += key;
+        if (key == "BACKSPACE") {
+          recordedKeys += "[BACKSPACE]";
+        } else if (key == "ENTER") {
+          recordedKeys += "[ENTER]";
+        } else if (key == " ") {
+          recordedKeys += "[SPACE]";
+        } else {
+          recordedKeys += key;
+        }
+        Serial.println("Key recorded: " + key + " | Total: " + recordedKeys.length() + " chars");
       }
-      Serial.println("Key recorded: " + key + " | Total: " + recordedKeys.length() + " chars");
     }
     
     // Update activity time
@@ -983,9 +998,11 @@ bool testKeyboard() {
 void setup() {
   Serial.begin(115200);
   Serial.println("=== ESP32-S2 Hardware Reset Keyboard Starting ===");
+  Serial.println("Free heap at startup: " + String(ESP.getFreeHeap()) + " bytes");
   
   startTime = millis();
   lastActivity = millis();
+  lastWiFiCheck = millis(); // Initialize WiFi check timer
   
   // Initialize Preferences
   preferences.begin("esp32_wake_pc", false);
@@ -997,7 +1014,13 @@ void setup() {
   // Load saved macro
   recordedKeys = preferences.getString("macro", "");
   if (recordedKeys.length() > 0) {
-    Serial.println("Loaded saved macro: " + recordedKeys);
+    // Limit loaded macro to prevent memory issues
+    if (recordedKeys.length() > MAX_MACRO_LENGTH) {
+      Serial.println("WARNING: Saved macro too long (" + String(recordedKeys.length()) + " chars). Truncating to " + String(MAX_MACRO_LENGTH) + " chars.");
+      recordedKeys = recordedKeys.substring(0, MAX_MACRO_LENGTH);
+      preferences.putString("macro", recordedKeys); // Save truncated version
+    }
+    Serial.println("Loaded saved macro: " + String(recordedKeys.length()) + " chars");
   }
   
   // Initialize USB HID
@@ -1072,6 +1095,9 @@ void setup() {
   Serial.println("=== Setup Complete ===");
   Serial.println("Hardware Reset capability enabled!");
   Serial.println("Use 'Hardware Reset ESP32' button when keyboard gets stuck!");
+  Serial.println("Free heap after setup: " + String(ESP.getFreeHeap()) + " bytes");
+  Serial.println("WiFi check interval: " + String(WIFI_CHECK_INTERVAL / 1000) + " seconds");
+  Serial.println("Max macro length: " + String(MAX_MACRO_LENGTH) + " characters");
 }
 
 void loop() {
@@ -1082,31 +1108,61 @@ void loop() {
     dnsServer.processNextRequest();
   }
   
-  // Check WiFi connection and auto-restart if needed (only in STA mode)
-  if (isSTAMode && !wifiConnected) {
+  // Check WiFi connection and auto-reconnect with proper timer (only in STA mode)
+  if (isSTAMode) {
     unsigned long currentTime = millis();
-    unsigned long timeSinceStart = currentTime - wifiConnectStartTime;
     
-    // Auto-restart after 3 minutes (180,000 ms) if WiFi still not connected
-    if (timeSinceStart >= 180000) {
-      Serial.println("=== AUTO-RESTART DUE TO WiFi FAILURE ===");
-      Serial.println("WiFi connection failed for 3 minutes. Restarting ESP32...");
-      delay(2000); // Wait 2 seconds to send message
-      ESP.restart();
-    }
-    
-    // Try to reconnect WiFi every 10 seconds
-    if (timeSinceStart % 10000 == 0) {
-      Serial.println("Attempting WiFi reconnection...");
-      WiFi.disconnect();
-      WiFi.begin(savedSSID.c_str(), savedPassword.c_str());
+    // Check WiFi status every WIFI_CHECK_INTERVAL
+    if (currentTime - lastWiFiCheck >= WIFI_CHECK_INTERVAL) {
+      lastWiFiCheck = currentTime;
       
-      if (WiFi.status() == WL_CONNECTED) {
-        Serial.println("WiFi reconnection successful! IP: " + WiFi.localIP().toString());
-        wifiConnected = true;
-        wifiConnectStartTime = millis(); // Reset timer
+      if (WiFi.status() != WL_CONNECTED) {
+        wifiConnected = false;
+        wifiReconnectAttempts++;
+        
+        Serial.println("=== WiFi Disconnected ===");
+        Serial.println("Reconnect attempt: " + String(wifiReconnectAttempts) + "/" + String(MAX_WIFI_RECONNECT_ATTEMPTS));
+        Serial.println("Free heap: " + String(ESP.getFreeHeap()) + " bytes");
+        
+        // Try to reconnect
+        WiFi.disconnect();
+        delay(100);
+        WiFi.begin(savedSSID.c_str(), savedPassword.c_str());
+        
+        // Wait up to 10 seconds for connection
+        int waitCount = 0;
+        while (WiFi.status() != WL_CONNECTED && waitCount < 20) {
+          delay(500);
+          waitCount++;
+        }
+        
+        if (WiFi.status() == WL_CONNECTED) {
+          Serial.println("WiFi reconnected! IP: " + WiFi.localIP().toString());
+          wifiConnected = true;
+          wifiReconnectAttempts = 0; // Reset counter on success
+        } else {
+          Serial.println("WiFi reconnection failed.");
+          
+          // If too many failed attempts, restart ESP32
+          if (wifiReconnectAttempts >= MAX_WIFI_RECONNECT_ATTEMPTS) {
+            Serial.println("=== TOO MANY FAILED RECONNECT ATTEMPTS ===");
+            Serial.println("Restarting ESP32 to recover...");
+            delay(2000);
+            ESP.restart();
+          }
+        }
       } else {
-        Serial.println("WiFi reconnection failed. Will retry in 10 seconds.");
+        // WiFi is connected
+        if (!wifiConnected) {
+          wifiConnected = true;
+          wifiReconnectAttempts = 0;
+          Serial.println("WiFi status: Connected - IP: " + WiFi.localIP().toString());
+        }
+        
+        // Periodic memory check - log if memory is getting low
+        if (ESP.getFreeHeap() < 50000) { // Less than 50KB free
+          Serial.println("WARNING: Low memory! Free heap: " + String(ESP.getFreeHeap()) + " bytes");
+        }
       }
     }
   }

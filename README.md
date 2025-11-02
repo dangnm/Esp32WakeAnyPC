@@ -245,6 +245,12 @@ For issues and questions:
 - **v1.1.0**: Added hardware reset capability
 - **v1.2.0**: Enhanced web interface and monitoring
 - **v1.3.0**: Added Access Point mode for easy WiFi setup
+- **v1.3.1**: **Critical Bug Fixes** - Fixed WiFi reconnection issues and memory overflow protection
+  - Fixed WiFi disconnection after several days (reconnection logic was broken)
+  - Added macro length limit (500 chars) to prevent memory overflow
+  - Added memory monitoring and low memory warnings
+  - Improved WiFi auto-reconnect with retry mechanism
+  - See [CHANGELOG_BUGFIX.md](CHANGELOG_BUGFIX.md) for details
 
 ---
 
